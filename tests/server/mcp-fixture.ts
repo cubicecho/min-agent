@@ -1,16 +1,14 @@
 import type { McpPoolOptions } from "@cubicecho/agent-mcp-pool";
-import { memoryTransport } from "@cubicecho/agent-mcp-pool/testing";
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { type ConnectableServer, memoryTransport } from "@cubicecho/agent-mcp-pool/testing";
 import {
-  CallToolRequestSchema,
-  CompleteRequestSchema,
-  GetPromptRequestSchema,
-  ListPromptsRequestSchema,
-  ListResourcesRequestSchema,
-  ListResourceTemplatesRequestSchema,
-  ListToolsRequestSchema,
-  ReadResourceRequestSchema,
-} from "@modelcontextprotocol/sdk/types.js";
+  createMcpServer,
+  inputRequired,
+  type McpServer,
+  type McpServerFactory,
+  ProtocolEra,
+  type ServerCapabilities,
+} from "@cubicecho/mcp-host";
+import { serveStdio } from "@cubicecho/mcp-host/stdio";
 import { createMcp } from "../../server/mcp.ts";
 import { mcpServerSchema } from "../../shared/types.ts";
 
@@ -49,23 +47,53 @@ const TEMPLATES = ["a", "b", "c"].map((name) => ({
 }));
 const TOPICS = ["mcp", "models", "memory", "routing"];
 
+/** The low-level server a fixture sets its handlers on, by method name. */
+type Handlers = McpServer["server"];
+
 /**
- * An SDK server declaring `capabilities` and nothing else: no tools, which is what these servers
- * are for. Since agent-mcp-pool 3.16.1 a server whose handshake does not declare `tools` connects
- * and is listed no tools, where it used to be listed them anyway and fail.
+ * One fixture server, speaking the era the test asked for: both, settling on the modern era as a
+ * current server does, or only the legacy handshake, as a server on an older SDK does.
+ *
+ * It declares `capabilities` and nothing else, so the prompt and resource servers list no tools.
+ * Since agent-mcp-pool 3.16.1 a server whose handshake does not declare `tools` connects and is
+ * listed no tools, where it used to be listed them anyway and fail.
+ *
+ * @param era - The era to serve.
+ * @param name - The server's name.
+ * @param capabilities - What it declares.
+ * @param handlers - Sets its request handlers on each instance.
+ * @returns A server that connects once, as `memoryTransport` builds one per connection.
  */
-function serverWith(name: string, capabilities: Record<string, object>) {
-  return new Server({ name, version: "0.0.1" }, { capabilities });
+function serverWith(
+  era: ProtocolEra,
+  name: string,
+  capabilities: ServerCapabilities,
+  handlers: (server: Handlers) => void,
+): ConnectableServer {
+  const factory: McpServerFactory = createMcpServer({
+    name,
+    version: "0.0.1",
+    capabilities,
+    register: (server) => handlers(server.server),
+  });
+  return {
+    async connect(transport) {
+      if (era === ProtocolEra.Legacy) {
+        await (await factory({ era })).connect(transport);
+        return;
+      }
+      serveStdio(factory, { transport });
+    },
+  };
 }
 
 /** A server holding five prompts, five resources and three templates, two to a page. */
-function docsServer() {
-  const server = serverWith("docs", { prompts: {}, resources: {}, completions: {} });
-  server.setRequestHandler(ListPromptsRequestSchema, ({ params }) => {
+function docsServer(server: Handlers) {
+  server.setRequestHandler("prompts/list", ({ params }) => {
     const { items, nextCursor } = page(PROMPTS, params?.cursor);
     return { prompts: items, nextCursor };
   });
-  server.setRequestHandler(GetPromptRequestSchema, ({ params }) => ({
+  server.setRequestHandler("prompts/get", ({ params }) => ({
     messages: [
       {
         role: "user",
@@ -73,15 +101,15 @@ function docsServer() {
       },
     ],
   }));
-  server.setRequestHandler(ListResourcesRequestSchema, ({ params }) => {
+  server.setRequestHandler("resources/list", ({ params }) => {
     const { items, nextCursor } = page(RESOURCES, params?.cursor);
     return { resources: items, nextCursor };
   });
-  server.setRequestHandler(ListResourceTemplatesRequestSchema, ({ params }) => {
+  server.setRequestHandler("resources/templates/list", ({ params }) => {
     const { items, nextCursor } = page(TEMPLATES, params?.cursor);
     return { resourceTemplates: items, nextCursor };
   });
-  server.setRequestHandler(ReadResourceRequestSchema, ({ params }) => {
+  server.setRequestHandler("resources/read", ({ params }) => {
     if (params.uri === "doc://image") {
       return { contents: [{ uri: params.uri, mimeType: "image/png", blob: "aGk=" }] };
     }
@@ -94,7 +122,7 @@ function docsServer() {
   });
   // The topic narrows by prefix, and by the other arguments where any were sent: `context`
   // reaching the server is what lets one argument's suggestions depend on another's value.
-  server.setRequestHandler(CompleteRequestSchema, ({ params }) => {
+  server.setRequestHandler("completion/complete", ({ params }) => {
     const prefix = params.argument.value;
     const narrowed = params.context?.arguments?.only;
     const values = TOPICS.filter(
@@ -102,43 +130,39 @@ function docsServer() {
     );
     return { completion: { values } };
   });
-  return server;
 }
 
 /** A server that declares prompts and resources and fails to list either. */
-function brokenServer() {
-  const server = serverWith("broken", { prompts: {}, resources: {} });
-  server.setRequestHandler(ListPromptsRequestSchema, () => {
+function brokenServer(server: Handlers) {
+  server.setRequestHandler("prompts/list", () => {
     throw new Error("prompts are down");
   });
-  server.setRequestHandler(ListResourcesRequestSchema, () => {
+  server.setRequestHandler("resources/list", () => {
     throw new Error("resources are down");
   });
-  server.setRequestHandler(ReadResourceRequestSchema, ({ params }) => {
+  server.setRequestHandler("resources/read", ({ params }) => {
     throw new Error(`${params.uri} is not here`);
   });
-  return server;
 }
 
 /** A server that holds one uri no listing names, as a `resource_link` would hand one over. */
-function linkServer() {
-  const server = serverWith("links", { resources: {} });
-  server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [] }));
-  server.setRequestHandler(ReadResourceRequestSchema, ({ params }) => {
+function linkServer(server: Handlers) {
+  server.setRequestHandler("resources/list", () => ({ resources: [] }));
+  server.setRequestHandler("resources/read", ({ params }) => {
     if (params.uri !== "link://1") {
       throw new Error(`${params.uri} is not here`);
     }
     return { contents: [{ uri: params.uri, text: "the linked contents" }] };
   });
-  return server;
 }
 
 /** A server with tools and nothing else, which no prompt or resource listing should ask. */
-function toolsServer() {
-  const server = serverWith("tools", { tools: {} });
-  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
-  return server;
+function toolsServer(server: Handlers) {
+  server.setRequestHandler("tools/list", () => ({ tools: [] }));
 }
+
+/** The key the `asks` server's question is answered under. */
+const BRANCH_KEY = "branch";
 
 /** The question `asks` puts to whoever made the call, and the form it wants filled in. */
 export const BRANCH_QUESTION = {
@@ -157,18 +181,23 @@ export const BRANCH_QUESTION = {
  * A server whose one tool asks the person a question mid-call and answers with what it was told,
  * as a server that wants a confirmation before it writes would.
  */
-function asksServer() {
-  const server = new Server({ name: "asks", version: "0.0.1" }, { capabilities: { tools: {} } });
-  server.setRequestHandler(ListToolsRequestSchema, () => ({
+function asksServer(server: Handlers) {
+  server.setRequestHandler("tools/list", () => ({
     tools: [
       { name: "push", description: "Pushes, asking where.", inputSchema: { type: "object" } },
     ],
   }));
-  server.setRequestHandler(CallToolRequestSchema, async () => {
-    const answer = await server.elicitInput(BRANCH_QUESTION);
+  // Asked as an input request: a modern client gets it in the result and calls again with the
+  // answer, and the SDK puts it to a legacy client as an elicitation request mid-call.
+  server.setRequestHandler("tools/call", (_request, ctx) => {
+    const answer = ctx.mcpReq.inputResponses?.[BRANCH_KEY];
+    if (answer === undefined) {
+      return inputRequired({
+        inputRequests: { [BRANCH_KEY]: inputRequired.elicit(BRANCH_QUESTION) },
+      });
+    }
     return { content: [{ type: "text", text: JSON.stringify(answer) }] };
   });
-  return server;
 }
 
 /** Every call the memory server was made, in order, with the arguments as they reached it. */
@@ -179,22 +208,20 @@ export const remembered: { tool: string; args: Record<string, unknown> }[] = [];
  * `file` ahead of a fold, all three hidden from the model, beside one tool the model may call.
  * What each is called with is kept in `remembered`, which is what a memory server files under.
  */
-function memoryServer() {
-  const server = serverWith("memory", { tools: {} });
+function memoryServer(server: Handlers) {
   const names = ["recall", "remember", "file", "lookup"];
-  server.setRequestHandler(ListToolsRequestSchema, () => ({
+  server.setRequestHandler("tools/list", () => ({
     tools: names.map((name) => ({
       name,
       description: `${name}s.`,
       inputSchema: { type: "object" },
     })),
   }));
-  server.setRequestHandler(CallToolRequestSchema, ({ params }) => {
+  server.setRequestHandler("tools/call", ({ params }) => {
     remembered.push({ tool: params.name, args: params.arguments ?? {} });
     const text = params.name === "recall" ? "likes tea" : `${params.name} done`;
     return { content: [{ type: "text", text }] };
   });
-  return server;
 }
 
 /** The row fields beyond the transport that a fixture server is configured with. */
@@ -218,14 +245,18 @@ const MEMORY_ROW = {
   ],
 };
 
+/** Each fixture server: what it declares, and its handlers. */
 const SERVERS = {
-  memory: memoryServer,
-  docs: docsServer,
-  broken: brokenServer,
-  links: linkServer,
-  tools: toolsServer,
-  asks: asksServer,
-};
+  memory: { capabilities: { tools: {} }, handlers: memoryServer },
+  docs: { capabilities: { prompts: {}, resources: {}, completions: {} }, handlers: docsServer },
+  broken: { capabilities: { prompts: {}, resources: {} }, handlers: brokenServer },
+  links: { capabilities: { resources: {} }, handlers: linkServer },
+  tools: { capabilities: { tools: {} }, handlers: toolsServer },
+  asks: { capabilities: { tools: {} }, handlers: asksServer },
+} satisfies Record<
+  string,
+  { capabilities: ServerCapabilities; handlers: (server: Handlers) => void }
+>;
 export type FixtureServer = keyof typeof SERVERS;
 
 /** A min-agent row for one fixture server, labelled so a test can tell label from id. */
@@ -238,22 +269,49 @@ const row = (id: FixtureServer) =>
     ...(id === "memory" ? MEMORY_ROW : {}),
   });
 
+/** The eras every fixture-backed suite runs on, for `describe.each(FIXTURE_ERAS)`. */
+export const FIXTURE_ERAS = [ProtocolEra.Modern, ProtocolEra.Legacy];
+
+/**
+ * The fixture servers, each built to serve one era.
+ *
+ * @param era - The era every server speaks.
+ * @returns A builder per server name, for `memoryTransport`.
+ */
+function serversIn(era: ProtocolEra) {
+  const servers: Record<string, () => ConnectableServer> = {};
+  for (const [name, { capabilities, handlers }] of Object.entries(SERVERS)) {
+    servers[name] = () => serverWith(era, name, capabilities, handlers);
+  }
+  return servers;
+}
+
 /**
  * The app's MCP servers, connected to the named fixtures in that order.
  *
+ * @param era - The era the fixture servers speak.
  * @param ids - The fixture servers to configure.
  * @returns The connected servers; `shutdown()` them after.
  */
-export async function connectFixtures(...ids: FixtureServer[]) {
-  return connectFixturesWith({}, ...ids);
+export async function connectFixtures(era: ProtocolEra, ...ids: FixtureServer[]) {
+  return connectFixturesWith(era, {}, ...ids);
 }
 
 /**
  * `connectFixtures` with pool options laid over the app's — a call timeout short enough to run
  * out inside a test.
+ *
+ * @param era - The era the fixture servers speak.
+ * @param options - Pool options laid over the app's.
+ * @param ids - The fixture servers to configure.
+ * @returns The connected servers; `shutdown()` them after.
  */
-export async function connectFixturesWith(options: McpPoolOptions, ...ids: FixtureServer[]) {
-  const mcp = createMcp({ createTransport: memoryTransport(SERVERS), log: {}, ...options });
+export async function connectFixturesWith(
+  era: ProtocolEra,
+  options: McpPoolOptions,
+  ...ids: FixtureServer[]
+) {
+  const mcp = createMcp({ createTransport: memoryTransport(serversIn(era)), log: {}, ...options });
   await mcp.sync(ids.map(row));
   return mcp;
 }
