@@ -228,10 +228,16 @@ function memoryServer(server: Handlers) {
 const MEMORY_ROW = {
   hiddenTools: ["recall", "remember", "file"],
   hooks: [
-    { id: "recall", on: "beforeTurn", tool: "recall", inject: true, args: { query: "{{prompt}}" } },
+    {
+      id: "recall",
+      on: "beforeExchange",
+      tool: "recall",
+      inject: true,
+      args: { query: "{{prompt}}" },
+    },
     {
       id: "remember",
-      on: "afterTurn",
+      on: "afterExchange",
       tool: "remember",
       args: {
         session: "{{session.id}}",
