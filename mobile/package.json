@@ -13,7 +13,7 @@
     "postinstall": "patch-package"
   },
   "dependencies": {
-    "@cubicecho/agent-mcp-pool": "^3.3.0",
+    "@cubicecho/agent-mcp-pool": "^5.0.0",
     "@radix-ui/react-slot": "^1.5.0",
     "@react-native-async-storage/async-storage": "2.2.0",
     "@ronradtke/react-native-markdown-display": "^9.0.3",
